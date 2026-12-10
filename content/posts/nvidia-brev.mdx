@@ -1,0 +1,126 @@
+---
+title: NVIDIA Brev
+description: Renting cloud GPUs with NVIDIA Brev for Isaac Lab simulation and GR00T training.
+descriptionEn: Renting cloud GPUs with NVIDIA Brev for Isaac Lab simulation and GR00T training.
+slug: nvidia-brev-post
+date: 2026-12-10
+type: Post
+image: /images/brev.png
+language: en
+---
+
+## Introduction
+
+For my SO-101 weight-sorting project I needed two things my Mac simply can't do: run Isaac Sim to generate simulated demonstrations, and fine-tune GR00T N1.7. I ended up doing both on [NVIDIA Brev](https://brev.nvidia.com), and it worked out nicely. This post is a quick tour of how I use it, plus the handful of gotchas that cost me the most time.
+
+## What is Brev?
+
+Brev is NVIDIA's cloud GPU platform. It pulls GPU machines from a bunch of providers (Massed Compute, AWS, and others) behind one CLI, so you can spin up a box, SSH into it, and pay by the hour without caring much about who is actually hosting it.
+
+I use it for two jobs:
+
+- **Generating sim data with Isaac Sim.** Isaac Sim needs an RTX GPU with RT cores, which rules out both my Mac and the Jetson Thor.
+- **Training GR00T N1.7-3B.** It needs around 40 GB of GPU memory and a 20k-step run takes hours.
+
+The setup is simple: I write code on my Mac, the Brev machine does the heavy lifting inside Docker, and Hugging Face is the shared drive for datasets and models between the Mac, Brev, and the Thor.
+
+## Getting Started
+
+Install the CLI and log in:
+
+```bash
+brew install brevdev/homebrew-brev/brev
+brev login
+```
+
+A nice touch: after logging in, Brev writes SSH config for every machine you create, so plain `ssh <machine-name>`, `scp`, and `rsync` just work. No IP addresses to remember.
+
+## Picking a Machine
+
+This is where I made the most mistakes, so here are the rules I wish I'd known up front:
+
+- **No A100s or H100s for Isaac Sim.** They don't have RT cores, so they can't render. You want something like an RTX 6000 Ada, RTX 5090, or RTX PRO 6000. I used an **RTX 6000 Ada (48 GB)**, which handled both simulation and training.
+- **Use Isaac Lab 3.0, not 2.3.** The renderer in Isaac Sim 5.1 (Isaac Lab 2.3) crashes on drivers newer than 580, and Brev machines tend to have very recent drivers.
+- **Budget your disk.** The two sim Docker images take about 68 GB together, and every GR00T checkpoint is about 24 GB.
+- **Check whether the machine can be stopped.** Some instance types (all of the `massedcompute_*` ones, for example) can only be *deleted*, and deleting wipes the disk. Always pull your data off first.
+
+To see what's available:
+
+```bash
+brev search gpu --wide | grep -i -E "TYPE|rtx|l40|a6000"
+```
+
+The `FEATURES` column tells you if a machine is stoppable (`S`) or delete-only (`-`). When I checked, the RTX 6000 Ada was $0.89/hr, but prices move around, so always check `brev search` yourself.
+
+## Creating and Connecting
+
+```bash
+# List several types; if the first one is out of stock, Brev tries the next
+brev create isaac-weightsort --type massedcompute_RTX6000Ada,excesssupply_RTX5090
+brev ls   # wait for RUNNING / COMPLETED / READY, about 6-7 minutes
+```
+
+<img src="/images/nvidia-brev/brev-ls.png" alt="brev ls output showing the isaac-weightsort instance running and ready" width={640} height={91} />
+
+Once it's ready, there are a few ways in:
+
+```bash
+brev shell isaac-weightsort               # SSH shell
+brev open isaac-weightsort cursor         # open remotely in Cursor / VS Code
+ssh isaac-weightsort "nvidia-smi"         # run a single command
+```
+
+Two small tips: if SSH stops working (say, after the machine was rebuilt), run `brev refresh`. And `brev exec` sometimes hangs for me, while plain `ssh <machine> "<command>"` never has.
+
+One habit I'd strongly recommend: **get code onto the machine through GitHub, not by rsyncing from your Mac.** Every dataset I generate records the git commit it came from, and uncommitted changes don't show up in that record. So I commit and push on the Mac, then pull on the machine.
+
+## Use Case 1: Generating Sim Data with Isaac Sim
+
+The scene, robot, and light-box assets come from NVIDIA's [Sim-to-Real SO-101 Workshop](https://github.com/isaac-sim/Sim-to-Real-SO-101-Workshop). The USD files live in Git LFS, so don't forget `git lfs pull`, or you'll load pointer files and get a silently empty scene.
+
+For the environment, I start from the official `nvcr.io/nvidia/isaac-lab:3.0.0` image and add a thin layer with the extra packages needed to write LeRobot datasets. The key is to pin torch, numpy, and friends to the versions Isaac Lab already ships with, so the extra layer doesn't break anything.
+
+Running the generator is one `docker run` that mounts three folders: my project repo (code in, data out), the workshop assets (read-only), and a cache folder for Isaac Sim's shaders so later launches start faster. I wrapped it in a small script, `~/run_gen3.sh`, and my workflow is always the same:
+
+```bash
+tmux new -s gen                          # so SSH drops don't kill the run
+~/run_gen3.sh --check_scene              # 1. just place the scene, save one image per camera
+~/run_gen3.sh --sessions 1 --seed 0      # 2. a short run; watch the video
+~/run_gen3.sh --sessions 50 --seed 0     # 3. the real thing
+```
+
+Each run writes into its own timestamped folder, so nothing gets overwritten. A few things I learned while scaling up:
+
+- **Run two generators per machine.** That gave about 1.5x the throughput. Three got about 1.9x, but it crashed occasionally and startup went from 4.5 to around 12 minutes.
+- **Never reuse a seed** across runs or machines, or you get identical data.
+- **Start parallel runs at least 20 seconds apart.** Output folders are named by the second, so simultaneous starts collide.
+- **Don't `docker kill` mid-run.** The dataset only gets fully written on a clean exit.
+- **Isaac Sim occasionally crashes.** Those runs have no `generation.json`, so I just rerun with the same seed and the merge step skips the broken folders.
+
+Here's what it looked like when I had several machines collecting at once:
+
+<img src="/images/nvidia-brev/collection-dashboard.png" alt="Progress dashboard for data collection across four Brev machines" width={640} height={379} />
+
+Getting the data back has one gotcha: the container runs as root, so the video files are root-only and a normal `rsync` quietly skips them. Adding `--rsync-path="sudo rsync"` fixes it:
+
+```bash
+rsync -av --rsync-path="sudo rsync" \
+  isaac-weightsort:~/Lerobot_force/outputs/sim_weight_sort/ outputs/sim_weight_sort/
+```
+
+## Use Case 2: Training GR00T N1.7
+
+Training also runs in Docker. The image only holds code and dependencies; datasets and base weights are downloaded from Hugging Face into a cache folder on the host, and checkpoints go to another host folder. I tag the image with the git commit, so I always know which version of the code a run used.
+
+The actual training is a single `lerobot-train` call with `--policy.type=groot` and `--policy.base_model_path=nvidia/GR00T-N1.7-3B`. Things worth knowing:
+
+- **Do a smoke test first** with `--steps=200 --save_freq=100`, to confirm the model loads, the loss goes down, and checkpoints actually get written.
+- **Your `HF_TOKEN` needs access** to your private dataset and to the gated `nvidia/Cosmos-Reason2-2B` model.
+- **The container user is uid 1001**, so `chown` the host cache and output folders first, or the container can't write to them.
+- **Watch the disk.** At about 24 GB per checkpoint, saving every 2,000 steps over 20k steps would need around 240 GB, more than my 350 GB disk could spare. Saving every 5,000 steps instead was fine (it only affects checkpoints, not training).
+
+For reference, on the RTX 6000 Ada with batch size 64, each step took about 1.4 seconds and used about 39.6 GB of GPU memory, so a 20k-step run took roughly 8 hours. Like the sim jobs, it runs in tmux.
+
+## Closing Thoughts
+
+Brev turned out to be a really comfortable way to borrow serious GPUs from a laptop: one CLI, SSH that just works, and hourly billing. Most of my pain wasn't Brev itself but the details around it: picking a GPU with RT cores, using the right Isaac Lab version, keeping an eye on disk, and remembering that some machines can only be deleted. Get those right, and the rest is just Docker and tmux.
