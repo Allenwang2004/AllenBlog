@@ -1,18 +1,11 @@
 'use client';
 
-import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { useEffect, useState } from 'react';
 import { TypeAnimation } from 'react-type-animation';
 
 import CustomLink from '@/components/CustomLink';
-
-const KinematicBand = dynamic(() => import('@/components/KinematicBand'), {
-  ssr: false,
-  loading: () => (
-    <div className="drafting-grid h-[160px] w-full rounded-xl border border-gray-300/70 bg-surface dark:border-gray-800 dark:bg-gray-950/40 sm:h-[240px] lg:h-[300px]" />
-  ),
-});
+import KinematicBand from '@/components/KinematicBand';
 
 const ROLES = ['Software Engineer', 'AI Engineer', 'Robotics Researcher'];
 
